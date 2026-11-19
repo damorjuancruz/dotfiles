@@ -10,6 +10,13 @@ se pierde aunque el watcher se corte o se reinicie la sesión.
 Cuando `plan.py build` reescribe review.html, la página se recarga sola (SSE). El servidor corre
 desacoplado de la sesión del agente y se apaga solo después de MAX_HOURS.
 
+Uso de la página como actividad: la página avisa (`POST /api/activity`, a lo sumo una vez por
+minuto) cuando el usuario la usa de verdad (mouse, teclado, scroll) con la pestaña visible. Esos
+avisos, los envíos y los pedidos se anotan en <STATE_ROOT>/activity/<fecha real>.jsonl con la
+sesión del agente que levantó el servidor. Con eso el colector `review_page` cuenta el tiempo de
+revisión de horas el día que se hizo (que no es el día que se revisa). Si el usuario se va o deja
+la página de fondo, no hay avisos y no se cuenta tiempo.
+
 Uso:
   server.py [--date AAAA-MM-DD] start        levanta el servidor (o reusa el que está vivo) e imprime la URL
   server.py [--date ...] status
@@ -18,6 +25,8 @@ Uso:
   server.py [--date ...] wait                espera el próximo evento, lo imprime y termina
   server.py [--date ...] ask ID              muestra el pedido ID que mandó la página
   server.py [--date ...] reply ID < texto    responde el pedido ID; la página lo recibe al instante
+  server.py [--date ...] theme-snippet       HTML para `html_render` de T3 Code: lee los colores del tema
+                                             del chat y se los manda a la página (ver THEME)
   server.py [--date ...] serve               (interno) corre el servidor en primer plano
 
 Eventos (una línea cada uno, con la hora adelante):
@@ -33,6 +42,7 @@ import argparse
 import http.server
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -57,9 +67,17 @@ ERR = "server.err"
 PAGE = "review.html"
 PAGE_STATE = "page_state.json"
 ASKS = "asks"
+THEME = "t3_theme.json"  # en STATE_ROOT: colores del tema de T3 Code capturados del chat (sirve para todos los días)
+THEME_VARS = ("background", "foreground", "muted", "muted-foreground", "card", "card-foreground", "popover",
+              "secondary", "secondary-foreground", "border", "ring", "primary", "primary-foreground", "accent",
+              "accent-foreground", "accent-surface", "destructive", "destructive-surface", "warning",
+              "warning-surface", "success", "info", "chart-1", "chart-2", "chart-3", "chart-4", "chart-5",
+              "chart-6", "input", "radius", "font-sans")
+THEME_VALUE_RX = re.compile(r"[\w\s#(),.%\"'-]{1,200}")
 MAX_HOURS = 16
 MAX_BODY = 5_000_000
 ACTIONS = ("review", "load", "cancel", "apply", "apply_more", "done")
+ACTIVITY_KINDS = ("input", "send", "ask")
 
 
 # --------------------------------------------------------------------------- utilidades
@@ -119,6 +137,72 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def activity_path(adir: Path, when: datetime) -> Path:
+    return adir / f"{when.date().isoformat()}.jsonl"
+
+
+def agent_ids() -> dict:
+    """Sesión de Claude Code y thread de T3 desde los que se corre el skill (si se conocen)."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    thread = os.environ.get("T3CODE_THREAD_ID") or ""
+    thread = thread.rsplit(":", 1)[-1].rsplit("%3A", 1)[-1][:8]  # como t3_code.short_id
+    return {k: v for k, v in {"session": sid[:8], "t3_thread": thread}.items() if v}
+
+
+def clean_theme(data: dict) -> dict:
+    if not isinstance(data, dict):
+        return {}
+    out = {k: str(v).strip() for k, v in data.items()
+           if k in THEME_VARS and isinstance(v, str) and THEME_VALUE_RX.fullmatch(v.strip())}
+    return out if out.get("background") and out.get("foreground") else {}
+
+
+def read_theme() -> dict:
+    try:
+        return common.read_json(common.STATE_ROOT / THEME, {}) or {}
+    except ValueError:
+        return {}
+
+
+def save_theme(theme: dict) -> None:
+    common.write_json(common.STATE_ROOT / THEME, {**theme, "captured_at": datetime.now().isoformat(timespec="seconds")})
+
+
+THEME_SNIPPET = """<div style="display:flex;gap:6px;align-items:center;font-size:13px;color:var(--muted-foreground)">
+<span style="width:14px;height:14px;border-radius:4px;background:var(--primary)"></span>
+<span style="width:14px;height:14px;border-radius:4px;background:var(--chart-2)"></span>
+<span style="width:14px;height:14px;border-radius:4px;background:var(--chart-3)"></span>
+<span id="st">Aplicando el tema de T3 Code a la página de revisión…</span></div>
+<script>
+(() => {
+  const names = __NAMES__;
+  const probe = document.createElement("div");
+  document.body.appendChild(probe);
+  const root = getComputedStyle(document.documentElement);
+  const out = {};
+  for (const n of names) {
+    if (n === "radius" || n === "font-sans") { out[n] = root.getPropertyValue("--" + n).trim(); continue; }
+    probe.style.color = "var(--" + n + ")";
+    out[n] = getComputedStyle(probe).color;
+  }
+  const st = document.getElementById("st");
+  fetch(__URL__, { method: "POST", body: JSON.stringify(out) })
+    .then((r) => { st.textContent = r.ok ? "Tema de T3 Code aplicado a la página de revisión" : "No se pudo aplicar el tema (" + r.status + ")"; })
+    .catch(() => { st.textContent = "No se pudo aplicar el tema: el servidor de la revisión no responde"; });
+})();
+</script>"""
+
+
+def cmd_theme_snippet(sdir: Path) -> int:
+    info = common.read_json(sdir / INFO) or {}
+    if not health(info):
+        print("✗ el servidor no está activo: corré `server.py start` primero", file=sys.stderr)
+        return 1
+    url = f"http://127.0.0.1:{info['port']}/api/theme?t={info['token']}"
+    print(THEME_SNIPPET.replace("__NAMES__", json.dumps(list(THEME_VARS))).replace("__URL__", json.dumps(url)))
+    return 0
+
+
 def page_url(info: dict) -> str:
     return f"http://127.0.0.1:{info['port']}/?t={info['token']}"
 
@@ -127,8 +211,10 @@ def page_url(info: dict) -> str:
 
 
 class App:
-    def __init__(self, sdir: Path, token: str):
+    def __init__(self, sdir: Path, token: str, activity_dir: Path | None = None, agent: dict | None = None):
         self.sdir, self.token = sdir, token
+        self.activity_dir = activity_dir or common.STATE_ROOT / "activity"
+        self.agent = agent or {}
         self.cond = threading.Condition()
         self.seq = 0
         self.events: list[tuple[int, str, dict]] = []
@@ -148,6 +234,15 @@ class App:
             if cur and cur != last:
                 last = cur
                 self.publish("reload", {"build": cur})
+
+    def record_activity(self, kind: str) -> None:
+        """Anota que el usuario usó la página, en el archivo del día en que lo hizo."""
+        now = datetime.now().astimezone()
+        rec = {"at": now.isoformat(timespec="seconds"), "kind": kind, "review_date": self.sdir.name, **self.agent}
+        with self.write_lock:
+            self.activity_dir.mkdir(parents=True, exist_ok=True)
+            with open(activity_path(self.activity_dir, now), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def save_state(self, st: dict) -> None:
         with self.write_lock:
@@ -231,6 +326,8 @@ def make_handler(app: App):
                     return self._json(common.read_json(app.sdir / PAGE_STATE))
                 if route == "/api/asks":
                     return self._json(list_asks(app.sdir))
+                if route == "/api/theme":
+                    return self._json(read_theme())
                 if route == "/api/events":
                     return self._events()
             except (BrokenPipeError, ConnectionResetError):
@@ -251,8 +348,48 @@ def make_handler(app: App):
             app.save_state(st)
             self._json({"ok": True})
 
+        def do_OPTIONS(self):
+            # Preflight del envío del tema desde el recuadro de html_render (otro origen).
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def _theme_post(self):
+            """Colores del tema que manda el recuadro de html_render. Viene de otro origen, así que
+            se autoriza solo con el token de la URL y se guardan únicamente variables conocidas."""
+            token = (self._query().get("t") or [""])[0]
+            n = int(self.headers.get("Content-Length") or 0)
+            if not secrets.compare_digest(token, app.token) or n <= 0 or n > 20000:
+                self.send_response(403)
+                self._cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                data = json.loads(self.rfile.read(n))
+            except (ValueError, UnicodeDecodeError):
+                data = {}
+            theme = clean_theme(data)
+            if theme:
+                save_theme(theme)
+                app.publish("theme", theme)
+                log_event(app.sdir, "TEMA recibido del chat de T3 Code")
+            self.send_response(200 if theme else 400)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self):
             route = self._route()
+            if route == "/api/theme":
+                return self._theme_post()
             if not self._authorized():
                 return self._send(403, b"forbidden", "text/plain")
             body = self._body()
@@ -264,9 +401,17 @@ def make_handler(app: App):
                         return self._send(400, b"falta sent/action", "text/plain")
                     app.save_state(body)
                     log_event(app.sdir, f"ENVIADO ronda={body.get('round')} acción={body['action']}")
+                    app.record_activity("send")
+                    return self._json({"ok": True})
+                if route == "/api/activity":
+                    kind = body.get("kind")
+                    if kind not in ACTIVITY_KINDS:
+                        return self._send(400, b"kind invalido", "text/plain")
+                    app.record_activity(kind)
                     return self._json({"ok": True})
                 if route == "/api/ask":
                     ask = app.new_ask(body)
+                    app.record_activity("ask")
                     log_event(app.sdir, f"PEDIDO {ask['id']} comentario {ask['issue']}")
                     return self._json({"id": ask["id"]})
                 if route == "/api/reply":
@@ -286,7 +431,9 @@ def make_handler(app: App):
             except FileNotFoundError:
                 return self._send(503, "Todavía no hay página de revisión: falta correr plan.py build.".encode(),
                                   "text/plain; charset=utf-8")
-            boot = f'<script>window.JTT_BUILD = {json.dumps(page_build(app.sdir))};</script>'
+            # Dentro de T3 Code la página toma la paleta de T3 (ver el comentario del CSS de la plantilla).
+            host = "document.documentElement.dataset.host = 't3';" if app.agent.get("t3_thread") else ""
+            boot = f'<script>window.JTT_BUILD = {json.dumps(page_build(app.sdir))};{host}</script>'
             at = html.find("<script")
             html = html[:at] + boot + html[at:] if at >= 0 else boot + html
             self._send(200, html.encode(), "text/html; charset=utf-8")
@@ -320,7 +467,7 @@ def serve(sdir: Path) -> int:
     if not info:
         print(f"No existe {sdir / INFO}: usá `start`.", file=sys.stderr)
         return 3
-    app = App(sdir, info["token"])
+    app = App(sdir, info["token"], agent=info.get("agent"))
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", int(info["port"])), make_handler(app))
     httpd.daemon_threads = True
     info.update(pid=os.getpid(), started=datetime.now().isoformat(timespec="seconds"))
@@ -348,7 +495,7 @@ def cmd_start(sdir: Path) -> int:
     port = info.get("port")
     if not port or not port_free(int(port)):
         port = free_port()
-    info = {"port": int(port), "token": info.get("token") or secrets.token_urlsafe(18)}
+    info = {"port": int(port), "token": info.get("token") or secrets.token_urlsafe(18), "agent": agent_ids()}
     common.write_json(sdir / INFO, info)
     os.chmod(sdir / INFO, 0o600)
     with open(sdir / ERR, "a") as err:
@@ -460,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dir", help=argparse.SUPPRESS)
     ap.add_argument("--config", help="ruta a config.json")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("start", "status", "stop", "watch", "wait", "serve"):
+    for name in ("start", "status", "stop", "watch", "wait", "serve", "theme-snippet"):
         sub.add_parser(name)
     sub.add_parser("ask").add_argument("id")
     sub.add_parser("reply").add_argument("id")
@@ -480,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = {
         "serve": serve, "start": cmd_start, "status": cmd_status, "stop": cmd_stop,
         "watch": lambda d: follow(d, once=False), "wait": lambda d: follow(d, once=True),
-        "ask": lambda d: cmd_ask(d, args.id), "reply": lambda d: cmd_reply(d, args.id, sys.stdin.read()),
+        "theme-snippet": cmd_theme_snippet, "ask": lambda d: cmd_ask(d, args.id), "reply": lambda d: cmd_reply(d, args.id, sys.stdin.read()),
     }
     return commands[args.cmd](sdir)
 
