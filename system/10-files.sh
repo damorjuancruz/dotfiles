@@ -15,6 +15,7 @@ white_list=(
   'etc/pam.d/system-local-login'
   'etc/systemd/logind.conf'
   'etc/udev/rules.d/60-libfprint-2-goodix-55a4.rules'
+  'etc/sysctl.d/99-sysrq.conf'
 )
 IgnorePathsExcept "/" "${white_list[@]}"
 
@@ -30,5 +31,6 @@ CopyFile /etc/pam.d/sudo
 CopyFile /etc/pam.d/system-local-login
 CopyFile /etc/systemd/logind.conf
 CopyFile /etc/udev/rules.d/60-libfprint-2-goodix-55a4.rules
+CopyFile /etc/sysctl.d/99-sysrq.conf
 
 SetFileProperty / mode 555
